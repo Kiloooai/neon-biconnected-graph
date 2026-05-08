@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Neon Biconnected Graph</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#050505;color:#ccc;font-family:'Segoe UI',Tahoma,sans-serif;overflow:hidden}
+canvas{display:block;width:100vw;height:100vh}
+#ui{
+position:absolute;top:10px;left:10px;width:280px;
+background:rgba(10,10,20,0.85);border:1px solid #444;
+border-radius:6px;padding:12px;font-size:12px;
+box-shadow:0 0 10px rgba(0,255,255,0.15);
+}
+h2{margin:0 0 8px 0;font-size:16px;color:#0ff;text-shadow:0 0 8px #0ff}
+.row{display:flex;justify-content:space-between;margin:6px 0;align-items:center}
+label{color:#aaa}
+.val{color:#0f0;min-width:40px;text-align:right}
+button{
+width:100%;margin:4px 0;padding:8px;background:#111;color:#0ff;
+border:1px solid #0ff;border-radius:4px;cursor:pointer;font-size:13px;
+box-shadow:0 0 6px rgba(0,255,255,0.3);
+}
+button:hover{background:#022}
+#stats{
+position:absolute;top:10px;right:10px;
+background:rgba(10,10,20,0.85);border:1px solid #444;
+border-radius:6px;padding:10px 14px;font-size:12px;
+box-shadow:0 0 10px rgba(0,255,255,0.15);
+}
+#hint{
+position:absolute;bottom:10px;left:0;right:0;text-align:center;
+font-size:12px;color:#666;pointer-events:none;
+}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+<h2>Neon Biconnected</h2>
+<div class="row"><label>Nodes</label><input id="nodes" type="range" min="5" max="40" value="20"><span class="val" id="v-nodes">20</span></div>
+<div class="row"><label>Extra edges</label><input id="extra" type="range" min="0" max="30" value="10"><span class="val" id="v-extra">10</span></div>
+<div class="row"><label>Glow</label><input id="glow" type="range" min="0" max="30" value="12"><span class="val" id="v-glow">12</span></div>
+<div class="row"><label>Color mode</label><input id="colorMode" type="range" min="0" max="3" value="0"><span class="val" id="v-colorMode">0</span></div>
+<button id="reset">Reset</button>
+<button id="pause">Pause</button>
+</div>
+<div id="stats">
+FPS: <span id="fps">0</span><br>
+Stage: <span id="stage">0</span><br>
+Nodes: <span id="nodeCount">0</span> Edges: <span id="edgeCount">0</span>
+</div>
+<div id="hint">Click canvas: 1st – highlight articulation/bridges; 2nd – break bridges; 3rd – reset</div>
+<script>
+(() => {
+const canvas = document.getElementById('c'); const ctx = canvas.getContext('2d');
+let W,H; const resize = () => { W=canvas.width=innerWidth; H=canvas.height=innerHeight; }; resize(); window.addEventListener('resize',resize);
+
+// Parameters
+const params = {
+  nodeCount:20,
+  extraEdges:10,
+  glow:12,
+  colorMode:0,
+  paused:false,
+  stage:0 // 0=normal,1=highlight,2=broken
+};
+const repulsion = 8000, springK=0.04, restLen=100, friction=0.92, centerPull=0.005;
+
+// UI binding
+const bind = (id,obj,prop,f=v=>v,disp=v=>v) => {
+  const el=document.getElementById(id);
+  el.addEventListener('input',()=>{ obj[prop]=f(+el.value); document.getElementById('v-'+id).textContent = disp(obj[prop]); });
+};
+bind('nodes',params,'nodeCount',v=>v,v=>v);
+bind('extra',params,'extraEdges',v=>v,v=>v);
+bind('glow',params,'glow',v=>v,v=>v);
+bind('colorMode',params,'colorMode',v=>Math.round(v),v=>v);
+document.getElementById('reset').onclick = initGraph;
+const pauseBtn = document.getElementById('pause');
+pauseBtn.onclick = () => { params.paused=!params.paused; pauseBtn.textContent = params.paused ? 'Resume':'Pause'; };
+
+canvas.addEventListener('click', ()=>{
+  if (params.stage===0) { computeArticulation(); params.stage=1; }
+  else if (params.stage===1) { breakBridges(); params.stage=2; }
+  else initGraph();
+});
+
+// Node class
+class Node {
+  constructor(){ this.x = Math.random()*(W-100)+50; this.y = Math.random()*(H-100)+50; this.vx=0; this.vy=0; }
+}
+let nodes=[]; let edges=[]; // edges: {a,b} with a,b indices
+
+function initGraph(){
+  nodes=[]; edges=[];
+  for(let i=0;i<params.nodeCount;i++) nodes.push(new Node());
+  // spanning tree
+  for(let i=1;i<nodes.length;i++){
+    const j = Math.floor(Math.random()*i);
+    edges.push({a:j,b:i});
+  }
+  // extra edges
+  let attempts=0;
+  while(extraCount()<params.extraEdges && attempts<1000){
+    const a = Math.floor(Math.random()*nodes.length);
+    const b = Math.floor(Math.random()*nodes.length);
+    if(a===b) continue;
+    if(edges.some(e=> (e.a===a&&e.b===b) || (e.a===b&&e.b===a) )) continue;
+    edges.push({a,b});
+    attempts++;
+  }
+  params.stage=0;
+  computeArticulation(); // sets articulationSet, bridgeSet
+}
+
+function extraCount(){ let cnt=0; for(let e of edges){ if(e.extra) cnt++; } return cnt; } // not needed
+
+// Global sets
+let articulationSet = new Set();
+let bridgeSet = new Set(); // set of edge indices (position in edges array) that are bridges
+
+function computeArticulation(){
+  articulationSet.clear(); bridgeSet.clear();
+  const n = nodes.length;
+  if(n===0) return;
+  const adj = Array.from({length:n},()=>[]);
+  edges.forEach((e,idx)=>{
+    adj[e.a].push({v:e.b, idx});
+    adj[e.b].push({v:e.a, idx});
+  });
+  let disc = Array(n).fill(-1), low = Array(n).fill(-1), parent = Array(n).fill(-1);
+  let time=0;
+  const dfs = (u) => {
+    disc[u]=low[u]=time++;
+    let children=0;
+    for(let {v,idx} of adj[u]){
+      if(disc[v]===-1){
+        children++;
+        parent[v]=u;
+        dfs(v);
+        low[u] = Math.min(low[u], low[v]);
+        if(parent[u]===-1 && children>1) articulationSet.add(u);
+        if(parent[u]!==-1 && low[v] >= disc[u]) articulationSet.add(u);
+        if(low[v] > disc[u]) bridgeSet.add(idx);
+      } else if(v !== parent[u]){
+        low[u] = Math.min(low[u], disc[v]);
+      }
+    }
+  };
+  for(let i=0;i<n;i++) if(disc[i]===-1) dfs(i);
+}
+
+function breakBridges(){
+  // Remove all bridge edges
+  edges = edges.filter((e,idx)=>!bridgeSet.has(idx));
+}
+
+// Force update
+function update(){
+  if(params.paused) return;
+  // repulsion
+  for(let i=0;i<nodes.length;i++){
+    let fx=0, fy=0;
+    for(let j=0;j<nodes.length;j++){
+      if(i===j) continue;
+      const dx = nodes[i].x - nodes[j].x;
+      const dy = nodes[i].y - nodes[j].y;
+      let d2 = dx*dx+dy*dy; if(d2===0) d2=0.1;
+      const d = Math.sqrt(d2);
+      const f = repulsion / d2;
+      fx += (dx/d)*f;
+      fy += (dy/d)*f;
+    }
+    // center pull
+    fx += (W/2 - nodes[i].x)*centerPull;
+    fy += (H/2 - nodes[i].y)*centerPull;
+    // spring forces
+    for(const e of edges){
+      let other;
+      if(e.a===i) other = nodes[e.b];
+      else if(e.b===i) other = nodes[e.a];
+      else continue;
+      const dx = other.x - nodes[i].x;
+      const dy = other.y - nodes[i].y;
+      const d = Math.sqrt(dx*dx+dy*dy)||1;
+      const f = springK * (d - restLen);
+      fx += (dx/d)*f;
+      fy += (dy/d)*f;
+    }
+    nodes[i].vx = (nodes[i].vx + fx) * friction;
+    nodes[i].vy = (nodes[i].vy + fy) * friction;
+    // Apply
+    nodes[i].x += nodes[i].vx;
+    nodes[i].y += nodes[i].vy;
+    // Bounce walls
+    const r=5;
+    if(nodes[i].x < r) nodes[i].x=r, nodes[i].vx*=-1;
+    if(nodes[i].x > W-r) nodes[i].x=W-r, nodes[i].vx*=-1;
+    if(nodes[i].y < r) nodes[i].y=r, nodes[i].vy*=-1;
+    if(nodes[i].y > H-r) nodes[i].y=H-r, nodes[i].vy*=-1;
+  }
+}
+let last=performance.now(); let fFrames=0; let fAcc=0;
+function draw(){
+  requestAnimationFrame(draw);
+  const now=performance.now(); const dt=(now-last)/1000; last=now;
+  fFrames++; fAcc+=dt; if(fAcc>=0.5){ document.getElementById('fps').textContent=(fFrames/fAcc).toFixed(1); fFrames=0; fAcc=0; }
+  update();
+  ctx.clearRect(0,0,W,H);
+  // Draw edges
+  for(const e of edges){
+    const n1 = nodes[e.a], n2 = nodes[e.b];
+    let col = '#0ff'; // cyan
+    if(params.stage===1){
+      if(bridgeSet.has(edges.indexOf(e))) col = '#ff0'; // yellow for bridges
+      else col = '#0ff';
+    } else if(params.stage===2){
+      // after break, bridges removed, but edges that remain
+      col = '#0ff';
+    }
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.5;
+    ctx.shadowColor = col; ctx.shadowBlur = params.glow;
+    ctx.beginPath(); ctx.moveTo(n1.x,n1.y); ctx.lineTo(n2.x,n2.y); ctx.stroke();
+    ctx.shadowBlur=0;
+  }
+  // Node colors
+  for(let i=0;i<nodes.length;i++){
+    let col;
+    if(params.stage===1 && articulationSet.has(i)) col = '#f0f'; // magenta for articulation
+    else if(params.stage===2){
+      // color by component
+      col = nodeCompColor(i);
+    } else col = '#0ff';
+    ctx.fillStyle = col;
+    ctx.shadowColor = col; ctx.shadowBlur = params.glow+2;
+    ctx.beginPath(); ctx.arc(nodes[i].x, nodes[i].y, 5, 0, Math.PI*2); ctx.fill();
+    ctx.shadowBlur=0;
+  }
+  // update stats
+  document.getElementById('stage').textContent = params.stage;
+  document.getElementById('nodeCount').textContent = nodes.length;
+  document.getElementById('edgeCount').textContent = edges.length;
+}
+function nodeCompColor(i){
+  // compute connected components (ignoring bridges)
+  // we can cache comps
+  if(!compId) computeComps();
+  const id = compId[i];
+  const hue = (id*137.5) % 360; // golden angle approx
+  return `hsl(${hue},100%,60%)`;
+}
+let compId = null;
+function computeComps(){
+  const n = nodes.length;
+  compId = new Array(n).fill(-1);
+  // Build adjacency without bridges
+  const adj = Array.from({length:n},()=>[]);
+  edges.forEach(e=>{ adj[e.a].push(e.b); adj[e.b].push(e.a); });
+  let cid=0;
+  for(let i=0;i<n;i++){
+    if(compId[i]===-1){
+      const queue=[i]; compId[i]=cid;
+      while(queue.length){
+        const u=queue.pop();
+        for(const v of adj[u]){
+          if(compId[v]===-1){ compId[v]=cid; queue.push(v); }
+        }
+      }
+      cid++;
+    }
+  }
+}
+draw();
+initGraph();
+})();
+</script>
+</body>
+</html>
